@@ -39,17 +39,17 @@ VIDEO_EXTENSIONS = {
 VIDEOS_SCHEMA = pa.schema(
     [
         ("video_id", pa.string()),
-        ("title", pa.string()),
-        ("status", pa.string()),
-        ("error", pa.string()),
-        ("conf", pa.float32()),
-        ("duration_sec", pa.float32()),
-        ("video_fps", pa.float32()),
-        ("processed_fps", pa.float32()),
-        ("total_frames", pa.int64()),
-        ("processed_frames", pa.int64()),
-        ("width", pa.int32()),
-        ("height", pa.int32()),
+        ("title", pa.string()),  # Video title
+        ("status", pa.string()),  # completed or failed
+        ("error", pa.string()),  # Error message if failed, else null
+        ("conf", pa.float32()),  # Detection confidence threshold used
+        ("duration_sec", pa.float32()),  # Length of video processed, in seconds
+        ("video_fps", pa.float32()),  # Native frame rate of the video
+        ("processed_fps", pa.float32()),  # Frame rate actually analyzed (after stride)
+        ("total_frames", pa.int64()),  # Frames in the video (counted while reading)
+        ("processed_frames", pa.int64()),  # Frames actually run through the detector
+        ("width", pa.int32()),  # Frame width in pixels
+        ("height", pa.int32()),  # Frame height in pixels
         ("started_at", pa.timestamp("us", tz="UTC")),
         ("finished_at", pa.timestamp("us", tz="UTC")),
     ]
@@ -58,17 +58,19 @@ VIDEOS_SCHEMA = pa.schema(
 DETECTIONS_SCHEMA = pa.schema(
     [
         ("video_id", pa.string()),
-        ("frame_idx", pa.int64()),
-        ("timestamp_sec", pa.float32()),
-        ("brand_id", pa.int16()),
-        ("brand_name", pa.string()),
-        ("confidence", pa.float32()),
+        ("frame_idx", pa.int64()),  # Frame number in the original video
+        ("timestamp_sec", pa.float32()),  # Time of the frame in seconds
+        ("brand_id", pa.int16()),  # Class ID from the model
+        ("brand_name", pa.string()),  # Brand label
+        ("confidence", pa.float32()),  # Detection confidence
         ("cx", pa.float32()),
-        ("cy", pa.float32()),
+        ("cy", pa.float32()),  # Center of the box in pixels
         ("w", pa.float32()),
-        ("h", pa.float32()),
-        ("screen_pct", pa.float32()),
-        ("angle_deg", pa.float32()),
+        ("h", pa.float32()),  # Box width and height in pixels
+        ("screen_pct", pa.float32()),  # Box area as a percentage of the frame
+        ("angle_deg", pa.float32()),  # Rotation of the oriented box in degrees
+        ("clutter", pa.int32()),  # Logos detected in the same frame
+        ("center_dist", pa.float32()),  # Distance to frame center
     ]
 )
 
@@ -228,9 +230,7 @@ def make_writer(path: Path, fps: float, size: tuple[int, int]):
             except Exception:
                 pass
     for codec in ("avc1", "mp4v"):
-        writer = cv2.VideoWriter(
-            str(path), cv2.VideoWriter_fourcc(*codec), fps, size
-        )
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*codec), fps, size)
         if writer.isOpened():
             if codec == "mp4v":
                 print(
@@ -283,9 +283,7 @@ def save_video_metadata(output_dir: Path, meta: dict) -> Path | None:
         "title": str(meta.get("title", "")),
         "status": str(meta.get("status", "completed")),
         "error": str(meta.get("error")) if meta.get("error") is not None else None,
-        "conf": float(
-            meta.get("conf", 0.25) if meta.get("conf") is not None else 0.25
-        ),
+        "conf": float(meta.get("conf", 0.25) if meta.get("conf") is not None else 0.25),
         "duration_sec": float(meta.get("duration_sec", 0.0) or 0.0),
         "video_fps": float(meta.get("video_fps", 30.0) or 30.0),
         "processed_fps": float(meta.get("processed_fps", 30.0) or 30.0),
@@ -504,9 +502,7 @@ def download_youtube(source: str, temp_dir: Path) -> Path:
         if video_id:
             candidates.extend(
                 sorted(
-                    p
-                    for p in temp_dir.iterdir()
-                    if p.name.startswith(video_id + ".")
+                    p for p in temp_dir.iterdir() if p.name.startswith(video_id + ".")
                 )
             )
         for candidate in candidates:
@@ -646,10 +642,18 @@ def process_video(
                     class_ids = last_res.obb.cls.cpu().tolist()
                     confidences = last_res.obb.conf.cpu().tolist()
                     boxes = last_res.obb.xywhr.cpu().tolist()
+                    clutter = len(last_res.obb)
+                    frame_cx = w / 2.0
+                    frame_cy = h / 2.0
+                    half_diag = math.hypot(frame_cx, frame_cy) or 1.0
                     for cls_id, confidence, (cx, cy, bw, bh, rotation) in zip(
                         class_ids, confidences, boxes
                     ):
                         brand_name = model.names.get(int(cls_id), str(cls_id))
+                        angle_deg = float(math.degrees(rotation))
+                        center_dist = (
+                            math.hypot(cx - frame_cx, cy - frame_cy) / half_diag
+                        )
                         detections.append(
                             {
                                 "video_id": safe_id,
@@ -662,10 +666,10 @@ def process_video(
                                 "cy": float(cy),
                                 "w": float(bw),
                                 "h": float(bh),
-                                "screen_pct": float(
-                                    (bw * bh) / (w * h) * 100.0
-                                ),
-                                "angle_deg": float(math.degrees(rotation)),
+                                "screen_pct": float((bw * bh) / (w * h) * 100.0),
+                                "angle_deg": angle_deg,
+                                "clutter": int(clutter),
+                                "center_dist": float(center_dist),
                             }
                         )
                 annotated_frame = last_res.plot(
@@ -858,9 +862,7 @@ def main() -> int:
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
-    print(
-        f"\nCompleted: {completed} | Skipped: {skipped} | Failed: {failed}"
-    )
+    print(f"\nCompleted: {completed} | Skipped: {skipped} | Failed: {failed}")
     return 1 if failed else 0
 
 
