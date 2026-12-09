@@ -9,6 +9,7 @@ dependencies = [
     "ultralytics>=8.0.0",
     "yt-dlp>=2024.0.0",
     "pyarrow>=14.0.0",
+    "pandas>=2.3.3",
 ]
 
 [tool.uv]
