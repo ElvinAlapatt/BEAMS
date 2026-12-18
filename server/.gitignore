@@ -26,3 +26,4 @@ temp/
 *.ytdl
 *.log
 .DS_Store
+*.env
