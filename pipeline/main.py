@@ -3,7 +3,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import lru_cache
+import hashlib
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -11,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 from urllib.parse import urlparse
-
 import cv2
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -124,6 +125,16 @@ def _positive_float(value: str) -> float:
     return result
 
 
+def _positive_int(value: str) -> int:
+    try:
+        result = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if result <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return result
+
+
 def _probability(value: str) -> float:
     try:
         result = float(value)
@@ -175,6 +186,17 @@ def _ffmpeg_path() -> str | None:
     if result.returncode == 0 and "libx264" in result.stdout:
         return ffmpeg
     return None
+
+
+@lru_cache(maxsize=1)
+def _half_precision_kwargs() -> dict[str, object]:
+    try:
+        from ultralytics.cfg import DEFAULT_CFG_DICT
+    except Exception:
+        return {"half": True}
+    if "quantize" in DEFAULT_CFG_DICT:
+        return {"quantize": 16}
+    return {"half": True}
 
 
 def make_writer(path: Path, fps: float, size: tuple[int, int]):
@@ -379,6 +401,11 @@ def safe_video_id(value: str) -> str:
     return result or "video"
 
 
+def local_video_id(path: Path) -> str:
+    digest = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:8]
+    return f"{safe_video_id(path.stem)}-{digest}"
+
+
 def local_video_info(source: str) -> VideoInfo:
     path = Path(source).expanduser().resolve()
     if not path.is_file():
@@ -387,7 +414,7 @@ def local_video_info(source: str) -> VideoInfo:
         raise ValueError(f"Unsupported video extension: {path.suffix}")
     if path.stat().st_size <= 0:
         raise ValueError(f"Video file is empty: {path}")
-    return VideoInfo(video_id=path.stem, title=path.name, path=path)
+    return VideoInfo(video_id=local_video_id(path), title=path.name, path=path)
 
 
 def get_video_items(source: str) -> list[str]:
@@ -439,7 +466,7 @@ def get_video_items(source: str) -> list[str]:
     raise FileNotFoundError(f"Source not found: {raw}")
 
 
-def probe_youtube(source: str) -> VideoInfo:
+def probe_youtube(source: str) -> tuple[VideoInfo, dict]:
     normalized = normalize_youtube_url(source)
     if not is_youtube_url(normalized):
         raise ValueError(f"Invalid YouTube URL: {source}")
@@ -455,17 +482,20 @@ def probe_youtube(source: str) -> VideoInfo:
         raise RuntimeError(f"Could not resolve YouTube URL: {source}")
     video_id = str(info.get("id") or extract_yt_id(normalized))
     title = str(info.get("title") or video_id)
-    return VideoInfo(
-        video_id=video_id,
-        title=title,
-        duration=_float_or_none(info.get("duration")),
-        fps=_float_or_none(info.get("fps")),
-        width=_int_or_none(info.get("width")),
-        height=_int_or_none(info.get("height")),
+    return (
+        VideoInfo(
+            video_id=video_id,
+            title=title,
+            duration=_float_or_none(info.get("duration")),
+            fps=_float_or_none(info.get("fps")),
+            width=_int_or_none(info.get("width")),
+            height=_int_or_none(info.get("height")),
+        ),
+        info,
     )
 
 
-def download_youtube(source: str, temp_dir: Path) -> Path:
+def download_youtube(source: str, raw_info: dict, temp_dir: Path) -> Path:
     normalized = normalize_youtube_url(source)
     if not is_youtube_url(normalized):
         raise ValueError(f"Invalid YouTube URL: {source}")
@@ -484,7 +514,14 @@ def download_youtube(source: str, temp_dir: Path) -> Path:
         "socket_timeout": 30,
     }
     with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(normalized, download=True)
+        info = None
+        if hasattr(ydl, "process_ie_result"):
+            try:
+                info = ydl.process_ie_result(dict(raw_info), download=True)
+            except Exception:
+                info = None
+        if not info:
+            info = ydl.extract_info(normalized, download=True)
         if not info:
             raise RuntimeError(f"Could not download YouTube video: {source}")
         candidates = []
@@ -542,9 +579,16 @@ def process_video(
     conf: float = 0.25,
     reprocess: bool = False,
     device: str = "cpu",
+    batch_size: int = 8,
+    annotate: bool = True,
 ) -> str:
     started_at = datetime.now(timezone.utc)
-    safe_id = safe_video_id(extract_yt_id(source))
+    safe_id = (
+        safe_video_id(extract_yt_id(source))
+        if is_youtube_url(source)
+        else local_video_id(Path(source).expanduser().resolve())
+    )
+    precision = _half_precision_kwargs() if device != "cpu" else {}
     title = source
     duration = None
     video_fps = 0.0
@@ -559,12 +603,13 @@ def process_video(
     cap = None
     writer = None
     temp_dir = None
+    tmp_video = None
     detections = []
     try:
         if is_youtube_url(source):
-            info = probe_youtube(source)
+            info, raw_info = probe_youtube(source)
         else:
-            info = local_video_info(source)
+            info, raw_info = local_video_info(source), None
         safe_id = safe_video_id(info.video_id)
         title = info.title
         duration = info.duration
@@ -573,8 +618,10 @@ def process_video(
             return "skipped"
         model = get_model()
         if info.path is None:
+            if raw_info is None:
+                raise RuntimeError(f"Missing YouTube metadata for: {source}")
             temp_dir = tempfile.TemporaryDirectory(prefix="beams-")
-            downloaded_path = download_youtube(source, Path(temp_dir.name))
+            downloaded_path = download_youtube(source, raw_info, Path(temp_dir.name))
             info = replace(info, path=downloaded_path)
         if info.path is None or not info.path.is_file():
             raise FileNotFoundError(f"Video file not found for: {source}")
@@ -610,9 +657,10 @@ def process_video(
             eff_stride = 1
         processed_fps = max(0.1, float(video_fps / eff_stride))
         out_video = output_dir / f"{safe_id}.mp4"
-        writer = make_writer(out_video, processed_fps, (w, h))
+        tmp_video = output_dir / f"{safe_id}.tmp.mp4"
+        writer = make_writer(tmp_video, processed_fps, (w, h))
         if not writer.isOpened():
-            raise RuntimeError(f"Could not open video writer for {out_video}")
+            raise RuntimeError(f"Could not open video writer for {tmp_video}")
         print(f"\nProcessing: '{title}'")
         print(
             f"[{w}x{h} @ video_fps={video_fps:.1f} -> processed_fps={processed_fps:.1f} (stride={eff_stride}) | Device: {device}]"
@@ -626,53 +674,63 @@ def process_video(
             ) as pbar,
         ):
             while cap.isOpened():
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                ts = round(frame_idx / video_fps, 3)
-                last_res = model.predict(
-                    frame,
-                    conf=conf,
-                    device=device,
-                    verbose=False,
-                )[0]
-                if last_res.obb is not None and len(last_res.obb):
-                    class_ids = last_res.obb.cls.cpu().tolist()
-                    confidences = last_res.obb.conf.cpu().tolist()
-                    boxes = last_res.obb.xywhr.cpu().tolist()
-                    for cls_id, confidence, (cx, cy, bw, bh, rotation) in zip(
-                        class_ids, confidences, boxes
-                    ):
-                        brand_name = model.names.get(int(cls_id), str(cls_id))
-                        angle_deg = float(math.degrees(rotation))
-                        detections.append(
-                            {
-                                "video_id": safe_id,
-                                "frame_idx": frame_idx,
-                                "timestamp_sec": ts,
-                                "brand_id": int(cls_id),
-                                "brand_name": str(brand_name),
-                                "confidence": float(confidence),
-                                "cx": float(cx),
-                                "cy": float(cy),
-                                "w": float(bw),
-                                "h": float(bh),
-                                "screen_pct": float((bw * bh) / (w * h) * 100.0),
-                                "angle_deg": angle_deg,
-                            }
-                        )
-                annotated_frame = last_res.plot(
-                    line_width=1, font_size=0.4, labels=True, conf=True
-                )
-                writer.write(annotated_frame)
-                frame_idx += 1
-                processed_frames_count += 1
-                pbar.update(1)
-                for _ in range(eff_stride - 1):
-                    if not cap.grab():
+                batch_frames = []
+                batch_meta = []
+                while len(batch_frames) < batch_size:
+                    ret, frame = cap.read()
+                    if not ret:
                         break
+                    batch_frames.append(frame)
+                    batch_meta.append((frame_idx, round(frame_idx / video_fps, 3)))
                     frame_idx += 1
                     pbar.update(1)
+                    for _ in range(eff_stride - 1):
+                        if not cap.grab():
+                            break
+                        frame_idx += 1
+                        pbar.update(1)
+                if not batch_frames:
+                    break
+                results = model.predict(
+                    batch_frames,
+                    conf=conf,
+                    device=device,
+                    **precision,
+                    verbose=False,
+                )
+                for res, (idx, ts), frame in zip(results, batch_meta, batch_frames):
+                    if res.obb is not None and len(res.obb):
+                        class_ids = res.obb.cls.cpu().tolist()
+                        confidences = res.obb.conf.cpu().tolist()
+                        boxes = res.obb.xywhr.cpu().tolist()
+                        for cls_id, confidence, (cx, cy, bw, bh, rotation) in zip(
+                            class_ids, confidences, boxes
+                        ):
+                            brand_name = model.names.get(int(cls_id), str(cls_id))
+                            angle_deg = float(math.degrees(rotation))
+                            detections.append(
+                                {
+                                    "video_id": safe_id,
+                                    "frame_idx": idx,
+                                    "timestamp_sec": ts,
+                                    "brand_id": int(cls_id),
+                                    "brand_name": str(brand_name),
+                                    "confidence": float(confidence),
+                                    "cx": float(cx),
+                                    "cy": float(cy),
+                                    "w": float(bw),
+                                    "h": float(bh),
+                                    "screen_pct": float((bw * bh) / (w * h) * 100.0),
+                                    "angle_deg": angle_deg,
+                                }
+                            )
+                    output_frame = (
+                        res.plot(line_width=1, font_size=0.4, labels=True, conf=True)
+                        if annotate
+                        else frame
+                    )
+                    writer.write(output_frame)
+                    processed_frames_count += 1
         cap.release()
         cap = None
         writer.release()
@@ -715,6 +773,8 @@ def process_video(
         )
         if saved is None:
             raise RuntimeError(f"Failed to save metadata for {safe_id}")
+        os.replace(tmp_video, out_video)
+        tmp_video = None
         print(f"Video saved: {out_video}")
         print(f"Saved {len(detections)} detections: {parquet_path}")
         return "completed"
@@ -723,7 +783,7 @@ def process_video(
         failed_duration = (
             float(frame_idx / video_fps) if video_fps > 0 else float(duration or 0.0)
         )
-        save_video_metadata(
+        saved = save_video_metadata(
             output_dir,
             build_metadata(
                 safe_id,
@@ -741,6 +801,11 @@ def process_video(
                 started_at,
             ),
         )
+        if saved is None:
+            print(
+                f"Error: could not record failed status for {safe_id}",
+                file=sys.stderr,
+            )
         return "failed"
     finally:
         if cap is not None and cap.isOpened():
@@ -750,6 +815,14 @@ def process_video(
                 writer.release()
             except Exception as e:
                 print(f"Failed to finalize video: {e}", file=sys.stderr)
+        if tmp_video is not None:
+            try:
+                tmp_video.unlink(missing_ok=True)
+            except OSError as e:
+                print(
+                    f"Failed to remove temporary video {tmp_video}: {e}",
+                    file=sys.stderr,
+                )
         if temp_dir is not None:
             try:
                 temp_dir.cleanup()
@@ -765,6 +838,8 @@ def run_pipeline(
     fps: float | None = None,
     conf: float = 0.25,
     reprocess: bool = False,
+    batch_size: int = 8,
+    annotate: bool = True,
 ) -> tuple[int, int, int]:
     base_dir = Path(__file__).resolve().parent.parent
     model_path = base_dir / "model.pt"
@@ -778,6 +853,8 @@ def run_pipeline(
         )
     output_dir.mkdir(parents=True, exist_ok=True)
     device = "0" if torch.cuda.is_available() else "cpu"
+    if device != "cpu":
+        torch.backends.cudnn.benchmark = True
     model = None
 
     def get_model() -> YOLO:
@@ -801,6 +878,8 @@ def run_pipeline(
             conf=conf,
             reprocess=reprocess,
             device=device,
+            batch_size=batch_size,
+            annotate=annotate,
         )
         if status == "completed":
             completed += 1
@@ -840,6 +919,18 @@ def main() -> int:
         action="store_true",
         help="reprocess videos even if already completed",
     )
+    parser.add_argument(
+        "--batch",
+        type=_positive_int,
+        default=8,
+        metavar="N",
+        help="frames per inference batch (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--no-annotate",
+        action="store_true",
+        help="write frames without detection overlays (faster)",
+    )
     args = parser.parse_args()
     try:
         completed, skipped, failed = run_pipeline(
@@ -847,6 +938,8 @@ def main() -> int:
             fps=args.fps,
             conf=args.conf,
             reprocess=args.reprocess,
+            batch_size=args.batch,
+            annotate=not args.no_annotate,
         )
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
