@@ -48,6 +48,27 @@ def read_parquet_page(path: Path, limit: int, offset: int) -> dict[str, Any]:
     }
 
 
+def get_video_status(output_dir: Path, video_id: str) -> tuple[str, str | None] | None:
+    videos_path = output_dir / "videos.parquet"
+    if not videos_path.is_file():
+        return None
+    try:
+        with duckdb.connect(":memory:") as con:
+            row = con.execute(
+                "SELECT status, error FROM read_parquet(?) WHERE video_id = ? LIMIT 1",
+                [str(videos_path), video_id],
+            ).fetchone()
+    except duckdb.Error:
+        return None
+    if not row:
+        return None
+    status, error = row
+    return (
+        str(status) if status is not None else "",
+        str(error) if error is not None else None,
+    )
+
+
 def resolve_frame_timestamp(output_dir: Path, video_id: str, frame_idx: int) -> float:
     detections_path = output_dir / "detections" / f"{video_id}.parquet"
     videos_path = output_dir / "videos.parquet"

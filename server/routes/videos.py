@@ -2,9 +2,23 @@ from fastapi import APIRouter, HTTPException, Query, Response
 
 from config import OUTPUT_DIR
 from services.frames import extract_frame_jpeg
-from services.parquet import read_parquet_page, resolve_frame_timestamp
+from services.parquet import (
+    get_video_status,
+    read_parquet_page,
+    resolve_frame_timestamp,
+)
 
 router = APIRouter(prefix="/api/videos", tags=["videos"])
+
+
+def _ensure_available(video_id: str) -> None:
+    status = get_video_status(OUTPUT_DIR, video_id)
+    if status is None or status[0] != "failed":
+        return
+    detail = f"Video {video_id} failed processing"
+    if status[1]:
+        detail = f"{detail}: {status[1]}"
+    raise HTTPException(status_code=404, detail=detail)
 
 
 @router.get("")
@@ -25,6 +39,7 @@ def list_detections(
     limit: int = Query(default=500, ge=1, le=5000),
     offset: int = Query(default=0, ge=0),
 ) -> dict:
+    _ensure_available(video_id)
     detections_path = OUTPUT_DIR / "detections" / f"{video_id}.parquet"
     try:
         return read_parquet_page(detections_path, limit=limit, offset=offset)
@@ -45,6 +60,7 @@ def get_video_frame(
             status_code=400, detail="Provide either 'frame_idx' or 't' query parameter"
         )
 
+    _ensure_available(video_id)
     video_path = OUTPUT_DIR / f"{video_id}.mp4"
     timestamp_sec = (
         float(t)
