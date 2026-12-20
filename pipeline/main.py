@@ -69,8 +69,6 @@ DETECTIONS_SCHEMA = pa.schema(
         ("h", pa.float32()),  # Box width and height in pixels
         ("screen_pct", pa.float32()),  # Box area as a percentage of the frame
         ("angle_deg", pa.float32()),  # Rotation of the oriented box in degrees
-        ("clutter", pa.int32()),  # Logos detected in the same frame
-        ("center_dist", pa.float32()),  # Distance to frame center
     ]
 )
 
@@ -642,18 +640,11 @@ def process_video(
                     class_ids = last_res.obb.cls.cpu().tolist()
                     confidences = last_res.obb.conf.cpu().tolist()
                     boxes = last_res.obb.xywhr.cpu().tolist()
-                    clutter = len(last_res.obb)
-                    frame_cx = w / 2.0
-                    frame_cy = h / 2.0
-                    half_diag = math.hypot(frame_cx, frame_cy) or 1.0
                     for cls_id, confidence, (cx, cy, bw, bh, rotation) in zip(
                         class_ids, confidences, boxes
                     ):
                         brand_name = model.names.get(int(cls_id), str(cls_id))
                         angle_deg = float(math.degrees(rotation))
-                        center_dist = (
-                            math.hypot(cx - frame_cx, cy - frame_cy) / half_diag
-                        )
                         detections.append(
                             {
                                 "video_id": safe_id,
@@ -668,8 +659,6 @@ def process_video(
                                 "h": float(bh),
                                 "screen_pct": float((bw * bh) / (w * h) * 100.0),
                                 "angle_deg": angle_deg,
-                                "clutter": int(clutter),
-                                "center_dist": float(center_dist),
                             }
                         )
                 annotated_frame = last_res.plot(
